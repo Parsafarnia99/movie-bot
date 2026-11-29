@@ -2445,7 +2445,15 @@ async def import_backup_doc(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         parse_mode="HTML",
     )
 
-def _item_dedup_key(item: dict) -> str:
+def _item_dedup_key(item: dict | str, cache: dict | None = None) -> str:
+    if isinstance(item, str):
+        cache = cache or {}
+        resolved = cache.get(item)
+        if isinstance(resolved, dict):
+            item = resolved
+        else:
+            return f"id:{item.strip().lower()}"
+
     imdb_id = str(item.get("imdb_id") or "").strip().lower()
     if imdb_id:
         return f"imdb:{imdb_id}"
@@ -2464,12 +2472,15 @@ async def dedupe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     data = load_data()
     watched = data.get("watched", [])
     watchlist = data.get("watchlist", [])
+    cache = data.get("catalog_cache", {})
 
     # 1. Deduplicate watched (prefer keeping entries that have a rating)
     seen_watched: dict[str, dict] = {}
     removed_watched: list[str] = []
     for item in watched:
-        key = _item_dedup_key(item)
+        if not isinstance(item, dict):
+            continue
+        key = _item_dedup_key(item, cache)
         if key not in seen_watched:
             seen_watched[key] = item
         else:
@@ -2478,22 +2489,27 @@ async def dedupe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 seen_watched[key] = item
             removed_watched.append(str(item.get("title") or "Unknown"))
 
-    # 2. Deduplicate watchlist and remove items already in watched
-    seen_wl: dict[str, dict] = {}
+    # 2. Deduplicate watchlist (keep string IDs) and remove items already in watched
+    seen_wl_keys: set[str] = set()
+    kept_wl: list[str] = []
     removed_wl: list[str] = []
-    for item in watchlist:
-        key = _item_dedup_key(item)
-        if key in seen_watched or key in seen_wl:
-            removed_wl.append(str(item.get("title") or "Unknown"))
+    for wid in watchlist:
+        wid_str = str(wid)
+        info = cache.get(wid_str, {"title": wid_str})
+        key = _item_dedup_key(info if isinstance(info, dict) else wid_str, cache)
+        display_name = str(info.get("title") if isinstance(info, dict) else wid_str)
+        if key in seen_watched or key in seen_wl_keys:
+            removed_wl.append(display_name)
         else:
-            seen_wl[key] = item
+            seen_wl_keys.add(key)
+            kept_wl.append(wid_str)
 
     if not removed_watched and not removed_wl:
         await update.message.reply_text("✨ No duplicates found in your Watched or Watchlist.")
         return
 
     data["watched"] = list(seen_watched.values())
-    data["watchlist"] = list(seen_wl.values())
+    data["watchlist"] = kept_wl
     save_data(data)
 
     lines = ["🧹 <b>Duplicates Cleaned:</b>\n"]
