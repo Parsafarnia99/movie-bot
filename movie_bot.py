@@ -2383,6 +2383,7 @@ def main() -> None:
     app.add_handler(CommandHandler("upcoming", upcoming_cmd))
     app.add_handler(CommandHandler("done", done_cmd))
     app.add_handler(CommandHandler("rate", rate_cmd))
+    app.add_handler(MessageHandler(filters.Document.FileExtension("json"), import_backup_doc))
     app.add_handler(CommandHandler("search", search_cmd))
     app.add_handler(MessageHandler(filters.TEXT, log_any_message))
     app.add_handler(CommandHandler("removeactor", removeactor_cmd))
