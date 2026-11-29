@@ -2292,6 +2292,30 @@ def fetch_trailer_and_providers(media_type: str, tmdb_id: int, region: str = WAT
 
     return "\n".join(lines)
 
+async def import_backup_doc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Restore taste_profile.json when sent as a document in Telegram."""
+    if not update.message or not update.message.document:
+        return
+    doc = update.message.document
+    if not (doc.file_name or "").endswith(".json"):
+        return
+
+    tg_file = await doc.get_file()
+    raw_bytes = await tg_file.download_as_bytearray()
+    parsed = json.loads(raw_bytes.decode("utf-8"))
+
+    if not isinstance(parsed, dict) or "watched" not in parsed or "watchlist" not in parsed:
+        await update.message.reply_text("Invalid taste_profile.json format.")
+        return
+
+    save_data(parsed)
+    await update.message.reply_text(
+        f"✅ Restored backup: <b>{len(parsed.get('watched', []))}</b> watched, "
+        f"<b>{len(parsed.get('watchlist', []))}</b> watchlist, "
+        f"<b>{len(parsed.get('favorite_actors', []))}</b> favorite actors.",
+        parse_mode="HTML",
+    )
+
 def main() -> None:
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
