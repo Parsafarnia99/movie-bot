@@ -7,15 +7,12 @@ import logging
 import os
 import uuid
 from collections import defaultdict
-import requests
-from telegram.error import BadRequest
-from telegram import (
-    BotCommand,
+from telegram import (CallbackQuery, BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    ReplyKeyboardMarkup,
-    Update,
-)
+    ReplyKeyboardMarkup, Update)
+import requests
+from telegram.error import BadRequest
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
