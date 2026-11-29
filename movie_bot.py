@@ -1263,28 +1263,90 @@ def build_watched_rating_keyboard(watched_idx: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([row1, row2])
 
 async def update_card_message(
-    query,
-    text: str,
+    query: CallbackQuery,
+    text: str | None = None,
     reply_markup: InlineKeyboardMarkup | None = None,
-    parse_mode: str = "HTML",
+    parse_mode: str | None = "HTML",
+    caption: str | None = None,
 ) -> None:
-    """Safely edit either a photo caption or a text message."""
+    """Edit a callback card message safely whether it has photo media or text."""
+    msg = query.message
+    if not msg:
+        return
+
+    content = caption if caption is not None else (text or "")
+
     try:
-        if query.message and query.message.photo:
-            await query.edit_message_caption(
-                caption=text[:1024],
+        if getattr(msg, "photo", None):
+            await msg.edit_caption(
+                caption=content[:1024],
                 parse_mode=parse_mode,
                 reply_markup=reply_markup,
             )
         else:
-            await query.edit_message_text(
-                text=text,
+            await msg.edit_text(
+                text=content,
                 parse_mode=parse_mode,
                 reply_markup=reply_markup,
+                disable_web_page_preview=True,
             )
     except BadRequest as exc:
-        if "Message is not modified" not in str(exc):
+        err_msg = str(exc).lower()
+        if "message is not modified" in err_msg:
+            return
+        if "can't parse entities" in err_msg and parse_mode is not None:
+            if getattr(msg, "photo", None):
+                await msg.edit_caption(
+                    caption=content[:1024],
+                    parse_mode=None,
+                    reply_markup=reply_markup,
+                )
+            else:
+                await msg.edit_text(
+                    text=content,
+                    parse_mode=None,
+                    reply_markup=reply_markup,
+                    disable_web_page_preview=True,
+                )
+        else:
             raise
+
+def find_existing_status(
+    data: dict,
+    tmdb_id: int | None,
+    imdb_id: str | None,
+    title: str = "",
+) -> tuple[str | None, int | None, int | None, str | None]:
+    """Return (status, rating, watched_index, watchlist_id) if title is already saved."""
+    clean_title = title.strip().lower()
+
+    for idx, item in enumerate(data.get("watched", [])):
+        if not isinstance(item, dict):
+            continue
+        if (
+            (tmdb_id and item.get("tmdb_id") == tmdb_id)
+            or (imdb_id and item.get("imdb_id") == imdb_id)
+            or (clean_title and str(item.get("title") or "").strip().lower() == clean_title)
+        ):
+            return "watched", item.get("rating"), idx, None
+
+    cache = data.get("catalog_cache", {})
+    for wid in data.get("watchlist", []):
+        if isinstance(wid, dict):
+            info = wid
+            wid_str = str(wid.get("id") or "")
+        else:
+            wid_str = str(wid)
+            info = cache.get(wid_str, {"title": wid_str})
+
+        if (
+            (tmdb_id and info.get("tmdb_id") == tmdb_id)
+            or (imdb_id and info.get("imdb_id") == imdb_id)
+            or (clean_title and str(info.get("title") or "").strip().lower() == clean_title)
+        ):
+            return "watchlist", None, None, wid_str
+
+    return None, None, None, None
 
 async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
@@ -1395,16 +1457,39 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
         safe_title = html.escape(title)
         genre_line = f" • {html.escape(', '.join(genres[:3]))}" if genres else ""
+        imdb_id = (details.get("imdb_id") or "").strip() or None
+        status, existing_rating, watched_idx, existing_wid = find_existing_status(
+            data, tmdb_num, imdb_id, title
+        )
+
+        safe_title = html.escape(title)
+        genre_line = f" • {html.escape(', '.join(genres[:3]))}" if genres else ""
         caption = (
             f"<b>{safe_title}</b> ({year})\n"
             f"<i>{kind_label}{genre_line} • TMDb ⭐ {rating_label}</i>\n\n"
             f"{html.escape(overview[:600])}"
         )
-        card_kb = InlineKeyboardMarkup([
-            [
+
+        if status == "watched":
+            rating_txt = f" ({existing_rating}/10)" if existing_rating else " (Unrated)"
+            caption += f"\n\n✅ <b>Already in your Watched list{rating_txt}</b>"
+            first_row = [
+                InlineKeyboardButton("⭐ Update Rating", callback_data=f"pickrate:{watched_idx}"),
+            ]
+        elif status == "watchlist":
+            caption += "\n\n📌 <b>Already in your Watchlist</b>"
+            target_wid = existing_wid or cid
+            first_row = [
+                InlineKeyboardButton("✅ Watched & Rate", callback_data=f"done:{target_wid}"),
+            ]
+        else:
+            first_row = [
                 InlineKeyboardButton("➕ Watchlist", callback_data=f"wl:{cid}"),
                 InlineKeyboardButton("✅ Watched & Rate", callback_data=f"done:{cid}"),
-            ],
+            ]
+
+        card_kb = InlineKeyboardMarkup([
+            first_row,
             [
                 InlineKeyboardButton(
                     "🎞 Trailer & Stream",
@@ -2316,6 +2401,67 @@ async def import_backup_doc(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         parse_mode="HTML",
     )
 
+def _item_dedup_key(item: dict) -> str:
+    imdb_id = str(item.get("imdb_id") or "").strip().lower()
+    if imdb_id:
+        return f"imdb:{imdb_id}"
+    tmdb_id = str(item.get("tmdb_id") or "").strip()
+    if tmdb_id:
+        return f"tmdb:{tmdb_id}:{item.get('type', 'movie')}"
+    title = str(item.get("title") or "").strip().lower()
+    return f"title:{title}:{item.get('type', 'movie')}"
+
+
+async def dedupe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Find and remove duplicate entries in watched and watchlist."""
+    if not update.message:
+        return
+
+    data = load_data()
+    watched = data.get("watched", [])
+    watchlist = data.get("watchlist", [])
+
+    # 1. Deduplicate watched (prefer keeping entries that have a rating)
+    seen_watched: dict[str, dict] = {}
+    removed_watched: list[str] = []
+    for item in watched:
+        key = _item_dedup_key(item)
+        if key not in seen_watched:
+            seen_watched[key] = item
+        else:
+            existing = seen_watched[key]
+            if existing.get("rating") is None and item.get("rating") is not None:
+                seen_watched[key] = item
+            removed_watched.append(str(item.get("title") or "Unknown"))
+
+    # 2. Deduplicate watchlist and remove items already in watched
+    seen_wl: dict[str, dict] = {}
+    removed_wl: list[str] = []
+    for item in watchlist:
+        key = _item_dedup_key(item)
+        if key in seen_watched or key in seen_wl:
+            removed_wl.append(str(item.get("title") or "Unknown"))
+        else:
+            seen_wl[key] = item
+
+    if not removed_watched and not removed_wl:
+        await update.message.reply_text("✨ No duplicates found in your Watched or Watchlist.")
+        return
+
+    data["watched"] = list(seen_watched.values())
+    data["watchlist"] = list(seen_wl.values())
+    save_data(data)
+
+    lines = ["🧹 <b>Duplicates Cleaned:</b>\n"]
+    if removed_watched:
+        sample_w = ", ".join(html.escape(t) for t in removed_watched[:10])
+        lines.append(f"• Removed <b>{len(removed_watched)}</b> from Watched ({sample_w})")
+    if removed_wl:
+        sample_wl = ", ".join(html.escape(t) for t in removed_wl[:10])
+        lines.append(f"• Removed <b>{len(removed_wl)}</b> from Watchlist ({sample_wl})")
+
+    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
 def main() -> None:
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
@@ -2382,11 +2528,12 @@ def main() -> None:
     app.add_handler(CommandHandler("recommend", recommend_cmd))
     app.add_handler(CommandHandler("upcoming", upcoming_cmd))
     app.add_handler(CommandHandler("done", done_cmd))
+    app.add_handler(CommandHandler("dedupe", dedupe_command))
     app.add_handler(CommandHandler("rate", rate_cmd))
-    app.add_handler(MessageHandler(filters.Document.FileExtension("json"), import_backup_doc))
     app.add_handler(CommandHandler("search", search_cmd))
     app.add_handler(MessageHandler(filters.TEXT, log_any_message))
     app.add_handler(CommandHandler("removeactor", removeactor_cmd))
+    app.add_handler(MessageHandler(filters.Document.FileExtension("json"), import_backup_doc))
     app.add_error_handler(error_handler)
 
     print("Bot is connected and listening for Telegram commands... (Press Ctrl+C to stop)")
