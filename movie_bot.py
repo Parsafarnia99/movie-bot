@@ -1,5 +1,6 @@
 import csv
 import html
+import re
 import io
 import json
 from datetime import date
@@ -7,12 +8,16 @@ import logging
 import os
 import uuid
 from collections import defaultdict
-from telegram import (CallbackQuery, BotCommand,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    ReplyKeyboardMarkup, Update)
 import requests
 from telegram.error import BadRequest
+from telegram import (
+    BotCommand,
+    InlineKeyboardButton,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -1514,6 +1519,42 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 reply_markup=card_kb,
             )
 
+    elif action == "dedupe":
+        watched = data.get("watched", [])
+        watchlist = data.get("watchlist", [])
+        seen_watched: dict[str, dict] = {}
+        removed_w = 0
+        for item in watched:
+            key = _item_dedup_key(item)
+            if key not in seen_watched:
+                seen_watched[key] = item
+            else:
+                if seen_watched[key].get("rating") is None and item.get("rating") is not None:
+                    seen_watched[key] = item
+                removed_w += 1
+
+        seen_wl: list[str] = []
+        removed_wl = 0
+        cache = data.get("catalog_cache", {})
+        for wid in watchlist:
+            info = cache.get(str(wid), {"title": str(wid)})
+            key = _item_dedup_key(info if isinstance(info, dict) else {"title": str(wid)})
+            if key in seen_watched or key in seen_wl:
+                removed_wl += 1
+            else:
+                seen_wl.append(wid)
+
+        if not removed_w and not removed_wl:
+            await update_card_message(query, "✨ No duplicates found in your Watched or Watchlist.")
+        else:
+            data["watched"] = list(seen_watched.values())
+            data["watchlist"] = seen_wl
+            save_data(data)
+            await update_card_message(
+                query,
+                f"🧹 Cleaned <b>{removed_w}</b> duplicate(s) from Watched and <b>{removed_wl}</b> from Watchlist.",
+            )
+
     elif action == "findadd" and len(parts) == 3:
         mode = parts[1]
         token = parts[2]
@@ -1796,17 +1837,23 @@ def fetch_tmdb_poster_for_title(title: str, data: dict) -> str | None:
     hit = next((r for r in res if r.get("media_type") in ("movie", "tv") and r.get("poster_path")), None)
     return build_poster_url(hit["poster_path"]) if hit else None
 
+def norm_search_text(text: str) -> str:
+    """Normalize curly quotes, apostrophes, and extra spaces for local search."""
+    s = (text or "").lower().strip()
+    s = s.replace("’", "'").replace("‘", "'").replace("`", "'")
+    s = re.sub(r"[^\w\s']", " ", s)
+    return " ".join(s.split())
 
 def search_local_library(query_text: str, data: dict) -> tuple[str, InlineKeyboardMarkup | None, str | None]:
     """Search watched and watchlist; return (html_text, keyboard, poster_url)."""
-    q_lower = query_text.strip().lower()
+    q_norm = norm_search_text(query_text)
     matches = []
     buttons = []
     matched_title = None
 
     for idx, item in enumerate(data.get("watched", [])):
         title = str(item.get("title", ""))
-        if q_lower in title.lower():
+        if q_norm and q_norm in norm_search_text(title):
             matched_title = matched_title or title
             rating = item.get("rating", 0)
             rating_str = f"{rating}/10" if rating else "Unrated (Seen)"
@@ -1821,7 +1868,7 @@ def search_local_library(query_text: str, data: dict) -> tuple[str, InlineKeyboa
     for wid in data.get("watchlist", []):
         info = data.get("catalog_cache", {}).get(wid, {"title": wid})
         title = str(info.get("title", wid))
-        if q_lower in title.lower():
+        if q_norm and q_norm in norm_search_text(title):
             matched_title = matched_title or title
             matches.append(f"📌 <b>Watchlist:</b> {html.escape(title)}")
             buttons.append([
