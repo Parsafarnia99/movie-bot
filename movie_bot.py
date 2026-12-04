@@ -1253,16 +1253,13 @@ async def removeactor_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         parse_mode="HTML",
     )
 
-def build_watched_rating_keyboard(watched_idx: int) -> InlineKeyboardMarkup:
-    row1 = [
-        InlineKeyboardButton(str(n), callback_data=f"setrate:{watched_idx}:{n}")
-        for n in range(1, 6)
+def build_watched_rating_keyboard(idx: int) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(f"⭐ {n}", callback_data=f"setrate:{idx}:{n}") for n in range(1, 6)],
+        [InlineKeyboardButton(f"⭐ {n}", callback_data=f"setrate:{idx}:{n}") for n in range(6, 11)],
+        [InlineKeyboardButton("🗑 Remove from Watched", callback_data=f"delwatched:{idx}")],
     ]
-    row2 = [
-        InlineKeyboardButton(str(n), callback_data=f"setrate:{watched_idx}:{n}")
-        for n in range(6, 11)
-    ]
-    return InlineKeyboardMarkup([row1, row2])
+    return InlineKeyboardMarkup(rows)
 
 async def update_card_message(
     query: CallbackQuery,
@@ -1390,6 +1387,21 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
         save_data(data)
         await update_card_message(query,f"🚫 Hidden <b>{safe_title}</b> — won't be suggested again.", parse_mode="HTML")
 
+    elif action == "delwatched" and item_id.isdigit():
+        idx = int(item_id)
+        watched_list = data.get("watched", [])
+        if 0 <= idx < len(watched_list):
+            removed = watched_list.pop(idx)
+            r_title = html.escape(str(removed.get("title", "Title")))
+            save_data(data)
+            await update_card_message(
+                query,
+                f"🗑 Removed <b>{r_title}</b> from your Watched list.",
+                parse_mode="HTML",
+            )
+        else:
+            await update_card_message(query, "Could not find that watched item anymore.")
+    
     elif action == "mediaextra" and len(parts) == 3 and parts[2].isdigit():
         m_kind = parts[1]
         tmdb_num = int(parts[2])
@@ -1846,14 +1858,18 @@ def norm_search_text(text: str) -> str:
 
 def search_local_library(query_text: str, data: dict) -> tuple[str, InlineKeyboardMarkup | None, str | None]:
     """Search watched and watchlist; return (html_text, keyboard, poster_url)."""
-    q_norm = norm_search_text(query_text)
+    q_norm = _norm_search_text(query_text)
     matches = []
     buttons = []
     matched_title = None
+    has_exact_match = False
 
     for idx, item in enumerate(data.get("watched", [])):
         title = str(item.get("title", ""))
-        if q_norm and q_norm in norm_search_text(title):
+        t_norm = _norm_search_text(title)
+        if q_norm and q_norm in t_norm:
+            if t_norm == q_norm:
+                has_exact_match = True
             matched_title = matched_title or title
             rating = item.get("rating", 0)
             rating_str = f"{rating}/10" if rating else "Unrated (Seen)"
@@ -1862,33 +1878,37 @@ def search_local_library(query_text: str, data: dict) -> tuple[str, InlineKeyboa
                 f"✅ <b>Watch History:</b> {html.escape(title)} ({media_type}) — <b>{rating_str}</b>"
             )
             buttons.append([
-                InlineKeyboardButton(f"⭐ Rate: {title[:32]}", callback_data=f"pickrate:{idx}")
+                InlineKeyboardButton(f"⭐ Rate / 🗑 Edit: {title[:26]}", callback_data=f"pickrate:{idx}")
             ])
 
     for wid in data.get("watchlist", []):
         info = data.get("catalog_cache", {}).get(wid, {"title": wid})
         title = str(info.get("title", wid))
-        if q_norm and q_norm in norm_search_text(title):
+        t_norm = _norm_search_text(title)
+        if q_norm and q_norm in t_norm:
+            if t_norm == q_norm:
+                has_exact_match = True
             matched_title = matched_title or title
             matches.append(f"📌 <b>Watchlist:</b> {html.escape(title)}")
             buttons.append([
                 InlineKeyboardButton(f"✅ Watched & Rate: {title[:28]}", callback_data=f"done:{wid}")
             ])
 
-    if not matches:
+    # Always offer to add the exact searched title if it isn't already an exact match
+    if not has_exact_match and query_text.strip():
         token = uuid.uuid4().hex[:8]
         PENDING_FIND_TITLES[token] = query_text.strip()
-        not_found_keyboard = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("➕ Add Watchlist", callback_data=f"findadd:wl:{token}"),
-                InlineKeyboardButton("✅ Add Watched", callback_data=f"findadd:seen:{token}"),
-            ]
+        buttons.append([
+            InlineKeyboardButton(f"➕ Watchlist: {query_text.strip()[:22]}", callback_data=f"findadd:wl:{token}"),
+            InlineKeyboardButton(f"✅ Watched: {query_text.strip()[:22]}", callback_data=f"findadd:seen:{token}"),
         ])
-        msg = f"❌ There is no such title (<b>{html.escape(query_text)}</b>) in your watch history or watchlist.\nAdd it now?"
-        return msg, not_found_keyboard, None
+
+    if not matches:
+        msg = f"❌ There is no exact title (<b>{html.escape(query_text)}</b>) in your watch history or watchlist.\nAdd it now?"
+        return msg, InlineKeyboardMarkup(buttons), None
 
     poster_url = fetch_tmdb_poster_for_title(matched_title, data) if matched_title else None
-    markup = InlineKeyboardMarkup(buttons[:10]) if buttons else None
+    markup = InlineKeyboardMarkup(buttons[:12]) if buttons else None
     header = f"<b>Results for \"{html.escape(query_text)}\":</b>\n\n"
     return header + "\n".join(matches[:20]), markup, poster_url
 
@@ -2215,6 +2235,15 @@ def search_tmdb_candidates(query_text: str) -> list[dict]:
         })
 
     candidates.sort(key=lambda c: c["score"], reverse=True)
+
+    q_exact = q_clean.strip().lower()
+    candidates.sort(
+        key=lambda c: (
+            0 if str(c.get("title") or c.get("name") or "").strip().lower() == q_exact else 1,
+            -(float(c.get("popularity") or 0.0)),
+        )
+    )
+    
     return candidates[:5]
 
 
