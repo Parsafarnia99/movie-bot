@@ -1849,7 +1849,7 @@ def fetch_tmdb_poster_for_title(title: str, data: dict) -> str | None:
     hit = next((r for r in res if r.get("media_type") in ("movie", "tv") and r.get("poster_path")), None)
     return build_poster_url(hit["poster_path"]) if hit else None
 
-def norm_search_text(text: str) -> str:
+def _norm_search_text(text: str) -> str:
     """Normalize curly quotes, apostrophes, and extra spaces for local search."""
     s = (text or "").lower().strip()
     s = s.replace("’", "'").replace("‘", "'").replace("`", "'")
