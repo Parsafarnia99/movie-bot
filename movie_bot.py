@@ -1354,8 +1354,8 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if len(parts) < 2:
         return
 
-    action = parts[0]
-    item_id = parts[1]
+    action = parts[0] if len(parts) > 0 else ""
+    item_id = parts[1] if len(parts) > 1 else ""
     data = load_data()
     info = data.get("catalog_cache", {}).get(item_id, {"title": item_id, "type": "movie", "genres": []})
     title = info.get("title", item_id)
@@ -1396,11 +1396,17 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
             save_data(data)
             await update_card_message(
                 query,
-                f"🗑 Removed <b>{r_title}</b> from your Watched list.",
+                caption=f"🗑 Removed <b>{r_title}</b> from your Watched list.",
+                reply_markup=None,
                 parse_mode="HTML",
             )
         else:
-            await update_card_message(query, "Could not find that watched item anymore.")
+            await update_card_message(
+                query,
+                caption="Item index is out of range. Run /find again.",
+                reply_markup=None,
+                parse_mode="HTML",
+            )
     
     elif action == "mediaextra" and len(parts) == 3 and parts[2].isdigit():
         m_kind = parts[1]
