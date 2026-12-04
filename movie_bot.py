@@ -1387,13 +1387,24 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
         save_data(data)
         await update_card_message(query,f"🚫 Hidden <b>{safe_title}</b> — won't be suggested again.", parse_mode="HTML")
 
-    elif action == "delwatched" and item_id.isdigit():
-        idx = int(item_id)
+    elif action == "delwatched":
+        idx_str = parts[1] if len(parts) > 1 else ""
+        if not idx_str.isdigit():
+            await update_card_message(
+                query,
+                caption="⚠️ Invalid item reference. Please run /find again.",
+                reply_markup=None,
+                parse_mode="HTML",
+            )
+            return
+
+        idx = int(idx_str)
         watched_list = data.get("watched", [])
         if 0 <= idx < len(watched_list):
             removed = watched_list.pop(idx)
             r_title = html.escape(str(removed.get("title", "Title")))
             save_data(data)
+            logger.info("Removed watched item at index %s: %s", idx, r_title)
             await update_card_message(
                 query,
                 caption=f"🗑 Removed <b>{r_title}</b> from your Watched list.",
@@ -1403,7 +1414,7 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
         else:
             await update_card_message(
                 query,
-                caption="Item index is out of range. Run /find again.",
+                caption="⚠️ That item is no longer in your Watched list.",
                 reply_markup=None,
                 parse_mode="HTML",
             )
@@ -2617,7 +2628,7 @@ def main() -> None:
     app.add_handler(
         CallbackQueryHandler(
             handle_card_button,
-            pattern="^(wl|ign|seen|done|rate|pickrate|setrate|findadd|actorfilms|actorbyname|favback|halloffame|mediaextra|picksearch|pickactor|page):",
+            pattern="^(wl|ign|seen|done|rate|pickrate|setrate|delwatched|findadd|actorfilms|actorbyname|favback|halloffame|mediaextra|picksearch|pickactor|page):",
         )
     )
     app.add_handler(CommandHandler("recommend", recommend_cmd))
