@@ -1,23 +1,24 @@
 import csv
 import html
-import re
 import io
 import json
-from datetime import date
 import logging
 import os
+import re
 import uuid
 from collections import defaultdict
+from datetime import date
+
 import requests
-from telegram.error import BadRequest
 from telegram import (
     BotCommand,
-    InlineKeyboardButton,
     CallbackQuery,
+    InlineKeyboardButton,
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
     Update,
 )
+from telegram.error import BadRequest
 from telegram.ext import (
     ApplicationBuilder,
     CallbackQueryHandler,
@@ -32,10 +33,12 @@ logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+logger = logging.getLogger(__name__)
 
 DATA_DIR = os.getenv("DATA_DIR", ".")
 os.makedirs(DATA_DIR, exist_ok=True)
 DATA_FILE = os.path.join(DATA_DIR, "taste_profile.json")
+PERSONAL_GROWTH_JSON = os.path.join(DATA_DIR, "personal_growth_movies.json")
 RATINGS_CSV = "ratings.csv"
 WATCHLIST_CSV = "watchlist.csv"
 PEOPLE_CSV = "people.csv"
@@ -50,10 +53,83 @@ MAIN_MENU_KEYBOARD = ReplyKeyboardMarkup(
         ["/recommend", "/upcoming"],
         ["/watched", "/watchlist"],
         ["/find", "/search", "/addactor"],
-        ["/favorites", "/done", "/export", "/help"],
+        ["/favorites", "/done", "/export", "/export_growth"],
     ],
     resize_keyboard=True,
 )
+
+
+def build_personal_growth_payload(data: dict) -> dict:
+    """Build clean {"movies": [...]} payload for the Personal Growth site."""
+    entries: list[dict] = []
+    seen_keys: set[tuple[str, str]] = set()
+    cache = data.get("catalog_cache", {}) if isinstance(data.get("catalog_cache"), dict) else {}
+
+    def _clean_type(raw_type: object) -> str:
+        t = str(raw_type or "movie").strip().lower()
+        return "Series" if ("series" in t or t == "tv") else "Movie"
+
+    for item in data.get("watched", []):
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        m_type = _clean_type(item.get("type"))
+        dedup = (title.lower(), m_type)
+        if dedup in seen_keys:
+            continue
+        seen_keys.add(dedup)
+
+        raw_rating = item.get("rating")
+        if isinstance(raw_rating, (int, float)) and raw_rating > 0:
+            rating_val: int | None = int(raw_rating)
+        elif isinstance(raw_rating, str) and raw_rating.strip().isdigit() and int(raw_rating.strip()) > 0:
+            rating_val = int(raw_rating.strip())
+        else:
+            rating_val = None
+
+        entries.append({
+            "title": title,
+            "type": m_type,
+            "status": "Watched",
+            "rating": rating_val,
+        })
+
+    for wid in data.get("watchlist", []):
+        if isinstance(wid, dict):
+            info = wid
+            wid_str = str(wid.get("id") or "")
+        else:
+            wid_str = str(wid)
+            cached = cache.get(wid_str)
+            info = cached if isinstance(cached, dict) else {"title": wid_str, "type": "movie"}
+
+        title = str(info.get("title") or wid_str).strip()
+        if not title:
+            continue
+        m_type = _clean_type(info.get("type"))
+        dedup = (title.lower(), m_type)
+        if dedup in seen_keys:
+            continue
+        seen_keys.add(dedup)
+
+        entries.append({
+            "title": title,
+            "type": m_type,
+            "status": "Watchlist",
+            "rating": None,
+        })
+
+    return {"movies": entries}
+
+
+def sync_personal_growth_json(data: dict) -> dict:
+    """Write personal_growth_movies.json without altering taste_profile.json."""
+    payload = build_personal_growth_payload(data)
+    with open(PERSONAL_GROWTH_JSON, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    return payload
 
 
 def load_data() -> dict:
@@ -75,6 +151,8 @@ def load_data() -> dict:
 def save_data(data: dict) -> None:
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+    sync_personal_growth_json(data)
+
 
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
 
@@ -107,6 +185,7 @@ def is_already_known(item_id: str, title: str, data: dict, extra_ids: set[str] |
             return True
 
     return False
+
 
 def get_tmdb_genre_map() -> dict[int, str]:
     """Fetch combined movie and TV genre ID -> name mapping from TMDb."""
@@ -554,6 +633,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /recommend — Personalized recommendations\n"
         "• /upcoming — Upcoming releases\n"
         "• /done — Mark a watchlist item as watched\n"
+        "• /export_growth — Export clean JSON for Personal Growth\n"
         "• /help — Command guide &amp; examples",
         parse_mode="HTML",
         reply_markup=MAIN_MENU_KEYBOARD,
@@ -575,7 +655,9 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• /search &lt;Title&gt; — Check library or add to watchlist (e.g. /search Severance)\n"
         "• /rate &lt;Title&gt; &lt;1-10&gt; — Log a rating (e.g. /rate Dune: Part Two 9)\n"
         "• /addactor &lt;Name&gt; — Add a favorite actor/actress (e.g. /addactor Florence Pugh)\n"
-        "• /removeactor &lt;Name&gt; — Remove a favorite actor/actress (e.g. /removeactor Florence Pugh)"
+        "• /removeactor &lt;Name&gt; — Remove a favorite actor/actress (e.g. /removeactor Florence Pugh)\n"
+        "• /export — Download full backup JSON and CSVs\n"
+        "• /export_growth — Export clean JSON for your Personal Growth site"
     )
     await update.message.reply_text(help_text, parse_mode="HTML", reply_markup=MAIN_MENU_KEYBOARD)
 
@@ -592,6 +674,7 @@ async def watchlist_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     data = load_data()
     text, markup = render_watchlist_page(data, page=0)
     await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
 
 def build_actor_filmography_html(person_id: int, data: dict) -> str:
     """Fetch a person's TMDb combined credits and format movies and series (seen & unseen) in HTML."""
@@ -664,6 +747,7 @@ def build_actor_filmography_html(person_id: int, data: dict) -> str:
     if len(output) > 3900:
         output = output[:3890] + "\n..."
     return output
+
 
 async def favorites_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     print("Received /favorites")
@@ -787,7 +871,6 @@ async def upcoming_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         items.append(card)
         return True
 
-    # 1. Upcoming TV series seasons for shows already watched (up to 2)
     tv_checked = 0
     for w in data.get("watched", []):
         if len(items) >= 2 or tv_checked >= 25:
@@ -857,7 +940,6 @@ async def upcoming_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             unique_key=mid,
         )
 
-    # 2. Upcoming movies starring favorite actors/actresses (up to 4 total)
     for actor in data.get("favorite_actors", []):
         if len(items) >= 4:
             break
@@ -885,7 +967,6 @@ async def upcoming_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             if try_add_upcoming_movie(m, f"Starring {actor}"):
                 break
 
-    # 3. Upcoming movies in top-rated genres (up to 6 total)
     if len(items) < 6:
         genre_scores: dict[str, list[int]] = defaultdict(list)
         for w in data.get("watched", []):
@@ -930,7 +1011,6 @@ async def upcoming_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                     if try_add_upcoming_movie(m, f"Top Genre: {genre_name}") and len(items) >= 6:
                         break
 
-    # 4. Fallback popular upcoming movies up to 6 total
     if len(items) < 6:
         popular_upcoming = requests.get(
             "https://api.themoviedb.org/3/discover/movie",
@@ -1189,40 +1269,6 @@ async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     save_data(data)
 
 
-    official_name = raw_name
-    known_for = ""
-    if TMDB_KEY:
-        res = requests.get(
-            "https://api.themoviedb.org/3/search/person",
-            params={"api_key": TMDB_KEY, "query": raw_name},
-            timeout=8,
-        ).json().get("results", [])
-        if res:
-            official_name = res[0].get("name", raw_name)
-            credits = [
-                c.get("title") or c.get("name")
-                for c in res[0].get("known_for", [])[:2]
-                if c.get("title") or c.get("name")
-            ]
-            if credits:
-                known_for = f" <i>(known for {html.escape(', '.join(credits))})</i>"
-
-    data = load_data()
-    if any(a.lower() == official_name.lower() for a in data["favorite_actors"]):
-        await update.message.reply_text(
-            f"<b>{html.escape(official_name)}</b> is already in your /favorites list.",
-            parse_mode="HTML",
-        )
-        return
-
-    data["favorite_actors"].append(official_name)
-    save_data(data)
-    await update.message.reply_text(
-        f"🌟 Added <b>{html.escape(official_name)}</b>{known_for} to your /favorites.",
-        parse_mode="HTML",
-    )
-
-
 async def removeactor_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Remove a favorite actor or actress: /removeactor <Name>"""
     print("Received /removeactor")
@@ -1253,6 +1299,7 @@ async def removeactor_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         parse_mode="HTML",
     )
 
+
 def build_watched_rating_keyboard(idx: int) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton(f"⭐ {n}", callback_data=f"setrate:{idx}:{n}") for n in range(1, 6)],
@@ -1260,6 +1307,7 @@ def build_watched_rating_keyboard(idx: int) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🗑 Remove from Watched", callback_data=f"delwatched:{idx}")],
     ]
     return InlineKeyboardMarkup(rows)
+
 
 async def update_card_message(
     query: CallbackQuery,
@@ -1310,6 +1358,7 @@ async def update_card_message(
         else:
             raise
 
+
 def find_existing_status(
     data: dict,
     tmdb_id: int | None,
@@ -1346,6 +1395,7 @@ def find_existing_status(
             return "watchlist", None, None, wid_str
 
     return None, None, None, None
+
 
 async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
@@ -1385,7 +1435,7 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
         if item_id not in data["ignored"]:
             data["ignored"].append(item_id)
         save_data(data)
-        await update_card_message(query,f"🚫 Hidden <b>{safe_title}</b> — won't be suggested again.", parse_mode="HTML")
+        await update_card_message(query, f"🚫 Hidden <b>{safe_title}</b> — won't be suggested again.", parse_mode="HTML")
 
     elif action == "delwatched":
         idx_str = parts[1] if len(parts) > 1 else ""
@@ -1418,7 +1468,7 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 reply_markup=None,
                 parse_mode="HTML",
             )
-    
+
     elif action == "mediaextra" and len(parts) == 3 and parts[2].isdigit():
         m_kind = parts[1]
         tmdb_num = int(parts[2])
@@ -1493,8 +1543,6 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
             data, tmdb_num, imdb_id, title
         )
 
-        safe_title = html.escape(title)
-        genre_line = f" • {html.escape(', '.join(genres[:3]))}" if genres else ""
         caption = (
             f"<b>{safe_title}</b> ({year})\n"
             f"<i>{kind_label}{genre_line} • TMDb ⭐ {rating_label}</i>\n\n"
@@ -1589,7 +1637,7 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
         token = parts[2]
         raw_title = PENDING_FIND_TITLES.get(token)
         if not raw_title:
-            await update_card_message(query,"That search prompt expired. Run /find again.")
+            await update_card_message(query, "That search prompt expired. Run /find again.")
             return
 
         meta = lookup_title_metadata(raw_title) if TMDB_KEY else None
@@ -1613,10 +1661,10 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 data["watchlist"].append(item_key)
             save_data(data)
             done_msg = f"📌 Added <b>{safe_final}</b> to your /watchlist."
-            if query.message.photo:
-                await update_card_message(query,caption=done_msg, parse_mode="HTML")
+            if query.message and query.message.photo:
+                await update_card_message(query, caption=done_msg, parse_mode="HTML")
             else:
-                await update_card_message(query,done_msg, parse_mode="HTML")
+                await update_card_message(query, done_msg, parse_mode="HTML")
 
         elif mode == "seen":
             data["watchlist"] = [
@@ -1639,14 +1687,16 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 })
             save_data(data)
             seen_msg = f"✅ Added <b>{safe_final}</b> to your watch history.\nTap a rating (1–10) or leave unrated:"
-            if query.message.photo:
-                await update_card_message(query,
+            if query.message and query.message.photo:
+                await update_card_message(
+                    query,
                     caption=seen_msg,
                     parse_mode="HTML",
                     reply_markup=build_rating_keyboard(item_key),
                 )
             else:
-                await update_card_message(query,
+                await update_card_message(
+                    query,
                     seen_msg,
                     parse_mode="HTML",
                     reply_markup=build_rating_keyboard(item_key),
@@ -1727,7 +1777,8 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 "genres": info.get("genres", []),
             })
         save_data(data)
-        await update_card_message(query,
+        await update_card_message(
+            query,
             f"🎬 Moved <b>{safe_title}</b> to watched and removed from watchlist.\nTap a rating (1–10):",
             parse_mode="HTML",
             reply_markup=build_rating_keyboard(item_id),
@@ -1740,7 +1791,7 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 w["rating"] = score
                 break
         save_data(data)
-        await update_card_message(query,f"⭐ Saved <b>{safe_title}</b> rating: <b>{score}/10</b>.", parse_mode="HTML")
+        await update_card_message(query, f"⭐ Saved <b>{safe_title}</b> rating: <b>{score}/10</b>.", parse_mode="HTML")
 
     elif action == "page" and len(parts) == 3 and parts[2].lstrip("-").isdigit():
         list_kind = parts[1]
@@ -1760,13 +1811,14 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
             w_title = html.escape(str(watched_list[idx].get("title", "Title")))
             current_rating = watched_list[idx].get("rating", 0)
             curr_str = f"{current_rating}/10" if current_rating else "Unrated"
-            await update_card_message(query,
+            await update_card_message(
+                query,
                 f"⭐ Select a new rating (1–10) for <b>{w_title}</b> (current: <b>{curr_str}</b>):",
                 parse_mode="HTML",
                 reply_markup=build_watched_rating_keyboard(idx),
             )
         else:
-            await update_card_message(query,"Could not find that watched item anymore.")
+            await update_card_message(query, "Could not find that watched item anymore.")
 
     elif action == "setrate" and len(parts) == 3 and item_id.isdigit() and parts[2].isdigit():
         idx = int(item_id)
@@ -1776,12 +1828,13 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
             watched_list[idx]["rating"] = score
             w_title = html.escape(str(watched_list[idx].get("title", "Title")))
             save_data(data)
-            await update_card_message(query,
+            await update_card_message(
+                query,
                 f"⭐ Updated <b>{w_title}</b> rating to <b>{score}/10</b>.",
                 parse_mode="HTML",
             )
         else:
-            await update_card_message(query,"Could not find that watched item anymore.")
+            await update_card_message(query, "Could not find that watched item anymore.")
 
     elif action == "seen":
         norm_title = str(title).strip().lower()
@@ -1807,10 +1860,10 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
             })
         save_data(data)
         msg = f"✅ Marked <b>{safe_title}</b> as seen (unrated) and removed from watchlist."
-        if query.message.photo:
-            await update_card_message(query,caption=msg, parse_mode="HTML")
+        if query.message and query.message.photo:
+            await update_card_message(query, caption=msg, parse_mode="HTML")
         else:
-            await update_card_message(query,msg, parse_mode="HTML")
+            await update_card_message(query, msg, parse_mode="HTML")
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1828,24 +1881,22 @@ async def post_init(application) -> None:
         BotCommand("find", "Check if a title is in your history or watchlist"),
         BotCommand("done", "Mark a watchlist title as watched"),
         BotCommand("search", "Search any movie or series on TMDb"),
-        BotCommand("export", "Download taste_profile.json and CSV backups"),
-        BotCommand("search", "Search library & TMDb: /search Title"),
         BotCommand("rate", "Log a rating: /rate Title 9"),
         BotCommand("addactor", "Add favorite actor/actress: /addactor Name"),
         BotCommand("removeactor", "Remove favorite actor/actress: /removeactor Name"),
+        BotCommand("dedupe", "Find & remove duplicate titles"),
+        BotCommand("export", "Download taste_profile.json and CSV backups"),
+        BotCommand("export_growth", "Export clean JSON for Personal Growth"),
         BotCommand("help", "Show all commands"),
     ])
-
-from telegram.ext import MessageHandler, filters
 
 
 async def log_any_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         print(f"Incoming text from {update.effective_user.username}: {update.message.text!r}")
 
+
 WAITING_FIND_QUERY = 1
-
-
 PENDING_FIND_TITLES: dict[str, str] = {}
 
 
@@ -1853,7 +1904,6 @@ def fetch_tmdb_poster_for_title(title: str, data: dict) -> str | None:
     """Resolve a title's TMDb poster URL if available."""
     if not TMDB_KEY or not title:
         return None
-    # Check if already cached with a poster_url
     for info in data.get("catalog_cache", {}).values():
         if str(info.get("title", "")).strip().lower() == title.strip().lower() and info.get("poster_url"):
             return info["poster_url"]
@@ -1866,12 +1916,14 @@ def fetch_tmdb_poster_for_title(title: str, data: dict) -> str | None:
     hit = next((r for r in res if r.get("media_type") in ("movie", "tv") and r.get("poster_path")), None)
     return build_poster_url(hit["poster_path"]) if hit else None
 
+
 def _norm_search_text(text: str) -> str:
     """Normalize curly quotes, apostrophes, and extra spaces for local search."""
     s = (text or "").lower().strip()
     s = s.replace("’", "'").replace("‘", "'").replace("`", "'")
     s = re.sub(r"[^\w\s']", " ", s)
     return " ".join(s.split())
+
 
 def search_local_library(query_text: str, data: dict) -> tuple[str, InlineKeyboardMarkup | None, str | None]:
     """Search watched and watchlist; return (html_text, keyboard, poster_url)."""
@@ -1911,7 +1963,6 @@ def search_local_library(query_text: str, data: dict) -> tuple[str, InlineKeyboa
                 InlineKeyboardButton(f"✅ Watched & Rate: {title[:28]}", callback_data=f"done:{wid}")
             ])
 
-    # Always offer to add the exact searched title if it isn't already an exact match
     if not has_exact_match and query_text.strip():
         token = uuid.uuid4().hex[:8]
         PENDING_FIND_TITLES[token] = query_text.strip()
@@ -1976,6 +2027,7 @@ async def find_receive_title(update: Update, context: ContextTypes.DEFAULT_TYPE)
 async def find_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     await update.message.reply_text("Search canceled.")
     return ConversationHandler.END
+
 
 WAITING_ADDACTOR_NAME = 2
 
@@ -2124,6 +2176,25 @@ async def addactor_receive_name(update: Update, context: ContextTypes.DEFAULT_TY
     await send_actor_disambiguation(update, candidates, raw_name)
     return ConversationHandler.END
 
+
+async def export_growth_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Export clean JSON file for Personal Growth site syncing."""
+    print("Received /export_growth")
+    if not update.message:
+        return
+
+    data = load_data()
+    pg_payload = sync_personal_growth_json(data)
+    pg_bytes = io.BytesIO(
+        json.dumps(pg_payload, indent=2, ensure_ascii=False).encode("utf-8")
+    )
+    pg_bytes.name = os.path.basename(PERSONAL_GROWTH_JSON)
+    await update.message.reply_document(
+        document=pg_bytes,
+        caption=f"🌱 Personal Growth sync JSON ({len(pg_payload['movies'])} titles).",
+    )
+
+
 async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     print("Received /export")
     if not update.message:
@@ -2134,7 +2205,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     watchlist = data.get("watchlist", [])
     cache = data.get("catalog_cache", {})
 
-    # 1. taste_profile.json
+    # 1. Full taste_profile.json
     json_bytes = io.BytesIO(
         json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
     )
@@ -2144,7 +2215,18 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         caption=f"💾 Full backup ({len(watched)} watched, {len(watchlist)} watchlist).",
     )
 
-    # 2. ratings.csv
+    # 2. Clean Personal Growth JSON
+    pg_payload = sync_personal_growth_json(data)
+    pg_bytes = io.BytesIO(
+        json.dumps(pg_payload, indent=2, ensure_ascii=False).encode("utf-8")
+    )
+    pg_bytes.name = os.path.basename(PERSONAL_GROWTH_JSON)
+    await update.message.reply_document(
+        document=pg_bytes,
+        caption=f"🌱 Personal Growth sync JSON ({len(pg_payload['movies'])} titles).",
+    )
+
+    # 3. ratings.csv
     ratings_buf = io.StringIO()
     writer = csv.writer(ratings_buf)
     writer.writerow(["id", "title", "type", "rating", "genres"])
@@ -2168,7 +2250,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         caption="📊 Exported ratings.csv",
     )
 
-    # 3. watchlist.csv
+    # 4. watchlist.csv
     wl_buf = io.StringIO()
     wl_writer = csv.writer(wl_buf)
     wl_writer.writerow(["id", "title", "type"])
@@ -2185,6 +2267,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         document=wl_bytes,
         caption="📌 Exported watchlist.csv",
     )
+
 
 WAITING_SEARCH_QUERY = 3
 
@@ -2233,7 +2316,6 @@ def search_tmdb_candidates(query_text: str) -> list[dict]:
         poster_url = build_poster_url(r.get("poster_path"))
         kind_label = "Movie" if media_type == "movie" else "Series"
 
-        # Score relevance: exact/substring title match + token overlap + TMDb popularity
         token_hits = sum(1 for tok in q_tokens if tok in title_lower or tok in orig_lower)
         exact_bonus = 100.0 if (q_lower in title_lower or q_lower in orig_lower) else 0.0
         popularity = float(r.get("popularity") or 0.0)
@@ -2248,6 +2330,7 @@ def search_tmdb_candidates(query_text: str) -> list[dict]:
             "rating_label": rating_label,
             "overview": overview,
             "poster_url": poster_url,
+            "popularity": popularity,
             "score": score,
         })
 
@@ -2260,7 +2343,7 @@ def search_tmdb_candidates(query_text: str) -> list[dict]:
             -(float(c.get("popularity") or 0.0)),
         )
     )
-    
+
     return candidates[:5]
 
 
@@ -2334,6 +2417,7 @@ async def search_receive_query(update: Update, context: ContextTypes.DEFAULT_TYP
     candidates = search_tmdb_candidates(query_text)
     await send_search_disambiguation(update, candidates, query_text)
     return ConversationHandler.END
+
 
 def build_hall_of_fame_text(data: dict) -> str:
     """Format all 10/10 rated titles in HTML."""
@@ -2415,7 +2499,6 @@ async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=markup)
 
 
-
 def fetch_trailer_and_providers(media_type: str, tmdb_id: int, region: str = WATCH_REGION) -> str:
     """Fetch official YouTube trailer URL and streaming providers from TMDb."""
     if not TMDB_KEY:
@@ -2423,7 +2506,6 @@ def fetch_trailer_and_providers(media_type: str, tmdb_id: int, region: str = WAT
 
     endpoint_type = "tv" if media_type == "series" else "movie"
 
-    # 1. Official YouTube Trailer
     videos = requests.get(
         f"https://api.themoviedb.org/3/{endpoint_type}/{tmdb_id}/videos",
         params={"api_key": TMDB_KEY, "language": "en-US"},
@@ -2441,7 +2523,6 @@ def fetch_trailer_and_providers(media_type: str, tmdb_id: int, region: str = WAT
                 trailer_url = f"https://www.youtube.com/watch?v={v['key']}"
                 break
 
-    # 2. Streaming Providers (flatrate / free / rent / buy)
     providers_data = requests.get(
         f"https://api.themoviedb.org/3/{endpoint_type}/{tmdb_id}/watch/providers",
         params={"api_key": TMDB_KEY},
@@ -2467,6 +2548,7 @@ def fetch_trailer_and_providers(media_type: str, tmdb_id: int, region: str = WAT
 
     return "\n".join(lines)
 
+
 async def import_backup_doc(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Restore taste_profile.json when sent as a document in Telegram."""
     if not update.message or not update.message.document:
@@ -2490,6 +2572,7 @@ async def import_backup_doc(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         f"<b>{len(parsed.get('favorite_actors', []))}</b> favorite actors.",
         parse_mode="HTML",
     )
+
 
 def _item_dedup_key(item: dict | str, cache: dict | None = None) -> str:
     if isinstance(item, str):
@@ -2520,7 +2603,6 @@ async def dedupe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     watchlist = data.get("watchlist", [])
     cache = data.get("catalog_cache", {})
 
-    # 1. Deduplicate watched (prefer keeping entries that have a rating)
     seen_watched: dict[str, dict] = {}
     removed_watched: list[str] = []
     for item in watched:
@@ -2535,7 +2617,6 @@ async def dedupe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                 seen_watched[key] = item
             removed_watched.append(str(item.get("title") or "Unknown"))
 
-    # 2. Deduplicate watchlist (keep string IDs) and remove items already in watched
     seen_wl_keys: set[str] = set()
     kept_wl: list[str] = []
     removed_wl: list[str] = []
@@ -2568,6 +2649,7 @@ async def dedupe_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
+
 def main() -> None:
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
@@ -2575,6 +2657,7 @@ def main() -> None:
 
     data = load_data()
     import_imdb_csvs(data)
+    sync_personal_growth_json(data)
     print(
         f"Loaded {len(data['watched'])} watched/rated, "
         f"{len(data['watchlist'])} watchlist, "
@@ -2582,6 +2665,7 @@ def main() -> None:
     )
 
     app = ApplicationBuilder().token(token).post_init(post_init).build()
+
     find_conv = ConversationHandler(
         entry_points=[CommandHandler("find", find_entry)],
         states={
@@ -2593,16 +2677,15 @@ def main() -> None:
         allow_reentry=True,
     )
     addactor_conv = ConversationHandler(
-            entry_points=[CommandHandler("addactor", addactor_entry)],
-            states={
-                WAITING_ADDACTOR_NAME: [
-                    MessageHandler(filters.TEXT & ~filters.COMMAND, addactor_receive_name)
-                ],
-            },
-            fallbacks=[CommandHandler("cancel", find_cancel)],
-            allow_reentry=True,
-        )
-
+        entry_points=[CommandHandler("addactor", addactor_entry)],
+        states={
+            WAITING_ADDACTOR_NAME: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, addactor_receive_name)
+            ],
+        },
+        fallbacks=[CommandHandler("cancel", find_cancel)],
+        allow_reentry=True,
+    )
     search_conv = ConversationHandler(
         entry_points=[CommandHandler("search", search_entry)],
         states={
@@ -2613,9 +2696,8 @@ def main() -> None:
         fallbacks=[CommandHandler("cancel", find_cancel)],
         allow_reentry=True,
     )
+
     app.add_handler(search_conv)
-    app.add_handler(CommandHandler("export", export_cmd))
-    
     app.add_handler(find_conv)
     app.add_handler(addactor_conv)
     app.add_handler(CommandHandler("start", start_cmd))
@@ -2625,21 +2707,23 @@ def main() -> None:
     app.add_handler(CommandHandler("watchlist", watchlist_cmd))
     app.add_handler(CommandHandler("favorites", favorites_cmd))
     app.add_handler(CommandHandler("stats", stats_cmd))
-    app.add_handler(
-        CallbackQueryHandler(
-            handle_card_button,
-            pattern="^(wl|ign|seen|done|rate|pickrate|setrate|delwatched|findadd|actorfilms|actorbyname|favback|halloffame|mediaextra|picksearch|pickactor|page):",
-        )
-    )
     app.add_handler(CommandHandler("recommend", recommend_cmd))
     app.add_handler(CommandHandler("upcoming", upcoming_cmd))
     app.add_handler(CommandHandler("done", done_cmd))
     app.add_handler(CommandHandler("dedupe", dedupe_command))
     app.add_handler(CommandHandler("rate", rate_cmd))
     app.add_handler(CommandHandler("search", search_cmd))
-    app.add_handler(MessageHandler(filters.TEXT, log_any_message))
     app.add_handler(CommandHandler("removeactor", removeactor_cmd))
+    app.add_handler(CommandHandler("export", export_cmd))
+    app.add_handler(CommandHandler("export_growth", export_growth_cmd))
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_card_button,
+            pattern="^(wl|ign|seen|done|rate|pickrate|setrate|delwatched|findadd|actorfilms|actorbyname|favback|halloffame|mediaextra|picksearch|pickactor|page):",
+        )
+    )
     app.add_handler(MessageHandler(filters.Document.FileExtension("json"), import_backup_doc))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, log_any_message))
     app.add_error_handler(error_handler)
 
     print("Bot is connected and listening for Telegram commands... (Press Ctrl+C to stop)")
