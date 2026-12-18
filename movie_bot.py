@@ -1,3 +1,4 @@
+import base64
 import csv
 import html
 import io
@@ -43,6 +44,13 @@ RATINGS_CSV = "ratings.csv"
 WATCHLIST_CSV = "watchlist.csv"
 PEOPLE_CSV = "people.csv"
 
+GITHUB_SYNC_TOKEN = os.environ.get("GITHUB_SYNC_TOKEN", "").strip()
+GITHUB_SYNC_REPO = os.environ.get("GITHUB_SYNC_REPO", "").strip()
+GITHUB_SYNC_BRANCH = os.environ.get("GITHUB_SYNC_BRANCH", "main").strip()
+GITHUB_MOVIES_SYNC_PATH = os.environ.get(
+    "GITHUB_MOVIES_SYNC_PATH", "personal_growth_movies.json"
+).strip().lstrip("/")
+
 PAGE_SIZE = 20
 
 TMDB_KEY = os.environ.get("TMDB_API_KEY", "").strip()
@@ -57,6 +65,61 @@ MAIN_MENU_KEYBOARD = ReplyKeyboardMarkup(
     ],
     resize_keyboard=True,
 )
+
+
+def push_json_to_github(
+    payload: dict,
+    file_path: str,
+    commit_msg: str,
+    token: str = GITHUB_SYNC_TOKEN,
+    repo: str = GITHUB_SYNC_REPO,
+    branch: str = GITHUB_SYNC_BRANCH,
+) -> bool:
+    """Publishes a JSON payload to GitHub via Contents API if changed."""
+    clean_path = (file_path or "").strip().lstrip("/")
+    if not (token and repo and clean_path):
+        return False
+
+    url = f"https://api.github.com/repos/{repo}/contents/{clean_path}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "PersonalGrowthBotSync/1.0",
+    }
+
+    content_str = json.dumps(payload, indent=2, ensure_ascii=False)
+    b64_content = base64.b64encode(content_str.encode("utf-8")).decode("ascii")
+
+    try:
+        get_resp = requests.get(url, headers=headers, params={"ref": branch}, timeout=12)
+        sha = None
+        if get_resp.status_code == 200:
+            existing = get_resp.json()
+            sha = existing.get("sha")
+            existing_b64 = (existing.get("content") or "").replace("\n", "")
+            if existing_b64 == b64_content:
+                return True
+        elif get_resp.status_code not in (404,):
+            logger.warning("[GitHub Sync] GET %s: %s %s", clean_path, get_resp.status_code, get_resp.text[:200])
+
+        body = {
+            "message": commit_msg,
+            "content": b64_content,
+            "branch": branch,
+        }
+        if sha:
+            body["sha"] = sha
+
+        put_resp = requests.put(url, headers=headers, json=body, timeout=15)
+        if put_resp.status_code in (200, 201):
+            logger.info("[GitHub Sync OK] %s:%s/%s", repo, branch, clean_path)
+            return True
+
+        logger.error("[GitHub Sync Error] PUT %s: %s %s", clean_path, put_resp.status_code, put_resp.text[:200])
+        return False
+    except Exception as exc:
+        logger.error("[GitHub Sync Exception] %s: %s", clean_path, exc)
+        return False
 
 
 def build_personal_growth_payload(data: dict) -> dict:
@@ -124,11 +187,17 @@ def build_personal_growth_payload(data: dict) -> dict:
     return {"movies": entries}
 
 
-def sync_personal_growth_json(data: dict) -> dict:
+def sync_personal_growth_json(data: dict, push_remote: bool = True) -> dict:
     """Write personal_growth_movies.json without altering taste_profile.json."""
     payload = build_personal_growth_payload(data)
     with open(PERSONAL_GROWTH_JSON, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2, ensure_ascii=False)
+    if push_remote:
+        push_json_to_github(
+            payload=payload,
+            file_path=GITHUB_MOVIES_SYNC_PATH,
+            commit_msg="sync: update personal_growth_movies.json",
+        )
     return payload
 
 
@@ -148,10 +217,10 @@ def load_data() -> dict:
     return data
 
 
-def save_data(data: dict) -> None:
+def save_data(data: dict, push_remote: bool = True) -> None:
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
-    sync_personal_growth_json(data)
+    sync_personal_growth_json(data, push_remote=push_remote)
 
 
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
@@ -315,7 +384,7 @@ def import_imdb_csvs(data: dict) -> None:
                 if name and name not in data["favorite_actors"]:
                     data["favorite_actors"].append(name)
 
-    save_data(data)
+    save_data(data, push_remote=False)
 
 
 def get_external_ratings(imdb_id: str) -> str:
@@ -386,7 +455,7 @@ def get_collection_next_picks(data: dict, limit: int = 3) -> list[dict]:
         if len(picks) >= limit:
             break
 
-    save_data(data)
+    save_data(data, push_remote=False)
     return picks
 
 
@@ -619,7 +688,7 @@ async def send_recommendation_cards(update: Update, items: list[dict], data: dic
                 parse_mode="HTML",
                 reply_markup=markup,
             )
-    save_data(data)
+    save_data(data, push_remote=False)
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1028,7 +1097,7 @@ async def upcoming_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             if len(items) >= 6:
                 break
 
-    save_data(data)
+    save_data(data, push_remote=False)
     await send_recommendation_cards(update, items, data)
 
 
@@ -1266,7 +1335,7 @@ async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         )
         await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
 
-    save_data(data)
+    save_data(data, push_remote=False)
 
 
 async def removeactor_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1293,7 +1362,7 @@ async def removeactor_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     data["favorite_actors"] = [a for a in data["favorite_actors"] if a != matched]
-    save_data(data)
+    save_data(data, push_remote=False)
     await update.message.reply_text(
         f"🗑️ Removed <b>{html.escape(matched)}</b> from your /favorites.",
         parse_mode="HTML",
@@ -1434,7 +1503,7 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
     elif action == "ign":
         if item_id not in data["ignored"]:
             data["ignored"].append(item_id)
-        save_data(data)
+        save_data(data, push_remote=False)
         await update_card_message(query, f"🚫 Hidden <b>{safe_title}</b> — won't be suggested again.", parse_mode="HTML")
 
     elif action == "delwatched":
@@ -1534,7 +1603,7 @@ async def handle_card_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
             "poster_url": poster_url,
             "reason": f"TMDb {kind_label} ({year}) • ⭐ {rating_label}",
         }
-        save_data(data)
+        save_data(data, push_remote=False)
 
         safe_title = html.escape(title)
         genre_line = f" • {html.escape(', '.join(genres[:3]))}" if genres else ""
@@ -2099,7 +2168,7 @@ def save_confirmed_actor_by_id(person_id: int, data: dict) -> tuple[str, int | N
         return f"🌟 <b>{html.escape(official_name)}</b> is already in your /favorites list.", person_id
 
     data["favorite_actors"].append(official_name)
-    save_data(data)
+    save_data(data, push_remote=False)
     print(f"Saved favorite actor: {official_name}")
     return f"🌟 Added <b>{html.escape(official_name)}</b> to your /favorites.", person_id
 
@@ -2184,7 +2253,7 @@ async def export_growth_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         return
 
     data = load_data()
-    pg_payload = sync_personal_growth_json(data)
+    pg_payload = sync_personal_growth_json(data, push_remote=True)
     pg_bytes = io.BytesIO(
         json.dumps(pg_payload, indent=2, ensure_ascii=False).encode("utf-8")
     )
@@ -2216,7 +2285,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     )
 
     # 2. Clean Personal Growth JSON
-    pg_payload = sync_personal_growth_json(data)
+    pg_payload = sync_personal_growth_json(data, push_remote=True)
     pg_bytes = io.BytesIO(
         json.dumps(pg_payload, indent=2, ensure_ascii=False).encode("utf-8")
     )
@@ -2565,7 +2634,7 @@ async def import_backup_doc(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await update.message.reply_text("Invalid taste_profile.json format.")
         return
 
-    save_data(parsed)
+    save_data(parsed, push_remote=True)
     await update.message.reply_text(
         f"✅ Restored backup: <b>{len(parsed.get('watched', []))}</b> watched, "
         f"<b>{len(parsed.get('watchlist', []))}</b> watchlist, "
@@ -2657,7 +2726,7 @@ def main() -> None:
 
     data = load_data()
     import_imdb_csvs(data)
-    sync_personal_growth_json(data)
+    sync_personal_growth_json(data, push_remote=True)
     print(
         f"Loaded {len(data['watched'])} watched/rated, "
         f"{len(data['watchlist'])} watchlist, "
